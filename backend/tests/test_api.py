@@ -1364,6 +1364,144 @@ class TestProductionHardeningAndHealth:
             reset_rate_limiter()
 
 
+class TestMultiProxyRotationAndCookies:
+    def test_comma_separated_proxy_rotation_recovers_from_bot_and_ip_blocks(self, monkeypatch):
+        from youtube_transcript_api._errors import IpBlocked
+
+        monkeypatch.setenv(
+            "YOUTUBE_PROXY_URL",
+            "http://u:p@10.0.0.1:8000, http://u:p@10.0.0.2:8000, http://u:p@10.0.0.3:8000, http://u:p@10.0.0.4:8000",
+        )
+        monkeypatch.delenv("WEBSHARE_PROXY_USERNAME", raising=False)
+        monkeypatch.delenv("WEBSHARE_PROXY_PASSWORD", raising=False)
+
+        attempted_proxies = []
+
+        def fake_tier1(video_id, lang, translate_to=None, client=None, proxy_override=None):
+            attempted_proxies.append(proxy_override)
+            if len(attempted_proxies) == 1:
+                raise IpBlocked(video_id)
+            if len(attempted_proxies) == 2:
+                raise RuntimeError("Sign in to confirm you're not a bot")
+            return (
+                "English",
+                "en",
+                False,
+                [],
+                [TranscriptSegment(text="Proxy rotation succeeded cleanly.", start=0.0, duration=4.0)],
+                "youtube-transcript-api",
+                [],
+                None,
+                None,
+                [],
+                None,
+            )
+
+        with (
+            patch("services._extract_via_youtube_transcript_api", side_effect=fake_tier1),
+            patch(
+                "services._extract_via_yt_dlp",
+                side_effect=RuntimeError("Sign in to confirm you're not a bot"),
+            ),
+            patch("services._extract_via_innertube_watch", side_effect=RequestBlocked("dQw4w9WgXcQ")),
+            patch("services.fetch_video_metadata", return_value=("Title", "Channel", "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")) as mock_meta,
+        ):
+            res = client.post("/api/transcript", json={"url": "dQw4w9WgXcQ"})
+
+        assert res.status_code == 200
+        assert len(attempted_proxies) == 3
+        assert len(set(attempted_proxies)) == 3
+        mock_meta.assert_called_once_with("dQw4w9WgXcQ", proxy_override=attempted_proxies[-1])
+
+    def test_rotation_caps_at_4_proxies_and_maps_to_429(self, monkeypatch):
+        monkeypatch.setenv(
+            "YOUTUBE_PROXY_URL",
+            "http://p1:8000,http://p2:8000,http://p3:8000,http://p4:8000,http://p5:8000",
+        )
+        attempted = []
+
+        def always_blocked(video_id, lang, translate_to=None, client=None, proxy_override=None):
+            attempted.append(proxy_override)
+            raise RequestBlocked(video_id)
+
+        with (
+            patch("services._extract_via_youtube_transcript_api", side_effect=always_blocked),
+            patch("services._extract_via_yt_dlp", side_effect=RuntimeError("HTTP Error 429: Too Many Requests")),
+            patch("services._extract_via_innertube_watch", side_effect=RequestBlocked("dQw4w9WgXcQ")),
+        ):
+            res = client.post("/api/transcript", json={"url": "dQw4w9WgXcQ"})
+
+        assert res.status_code == 429
+        assert res.json()["detail"]["error_code"] == "RATE_LIMITED"
+        assert len(attempted) == 4
+        assert len(set(attempted)) == 4
+
+    def test_ytdlp_receives_proxy_source_address_none_and_cookies_file(self, monkeypatch):
+        import base64
+        import os
+
+        cookie_text = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\ttz=UTC\n"
+        cookie_b64 = base64.b64encode(cookie_text.encode("utf-8")).decode("ascii")
+        monkeypatch.setenv("YOUTUBE_PROXY_URL", "http://u:p@9.9.9.9:8080")
+        monkeypatch.delenv("YOUTUBE_COOKIES_TXT", raising=False)
+        monkeypatch.setenv("YOUTUBE_COOKIES_B64", cookie_b64)
+
+        from services import _extract_via_yt_dlp, resolve_ytdlp_cookiefile
+
+        cookie_path = resolve_ytdlp_cookiefile()
+        assert cookie_path is not None
+        assert os.path.exists(cookie_path)
+        with open(cookie_path, "r", encoding="utf-8") as fh:
+            assert ".youtube.com" in fh.read()
+
+        captured_opts = {}
+
+        class _FakeYdl:
+            def __init__(self, opts):
+                captured_opts.update(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def extract_info(self, url, download=False):
+                return {
+                    "subtitles": {
+                        "en": [
+                            {
+                                "ext": "json3",
+                                "name": "English",
+                                "url": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ",
+                            }
+                        ]
+                    },
+                    "automatic_captions": {},
+                }
+
+        fake_sub_resp = MagicMock()
+        fake_sub_resp.status_code = 200
+        fake_sub_resp.json.return_value = {
+            "events": [{"tStartMs": 0, "dDurationMs": 2000, "segs": [{"utf8": "Hello cookies"}]}]
+        }
+
+        with (
+            patch("services.yt_dlp.YoutubeDL", side_effect=lambda opts: _FakeYdl(opts)),
+            patch("services.requests.get", return_value=fake_sub_resp) as mock_req_get,
+        ):
+            _extract_via_yt_dlp("dQw4w9WgXcQ", "en", proxy_override="http://u:p@9.9.9.9:8080")
+
+        assert captured_opts["proxy"] == "http://u:p@9.9.9.9:8080"
+        assert captured_opts["source_address"] is None
+        assert captured_opts["cookiefile"] == cookie_path
+        mock_req_get.assert_called_once()
+        assert mock_req_get.call_args.kwargs["proxies"] == {
+            "http": "http://u:p@9.9.9.9:8080",
+            "https": "http://u:p@9.9.9.9:8080",
+        }
+
+
 
 
 

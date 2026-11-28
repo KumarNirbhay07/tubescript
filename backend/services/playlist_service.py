@@ -20,14 +20,17 @@ from models import (
     TranscriptResponse,
 )
 from services import (
+    MAX_PROXY_ROTATION_ATTEMPTS,
     USER_AGENTS,
     VIDEO_ID_PATTERN,
-    _get_proxy_urls,
+    _get_candidate_proxies,
+    _is_bot_or_rate_limit_error,
     build_export_payload,
     extract_video_id,
     fetch_transcript_data,
     format_timestamp_human,
     parse_safe_youtube_url,
+    resolve_ytdlp_cookiefile,
 )
 
 MAX_BATCH_VIDEOS = 15
@@ -67,30 +70,47 @@ def resolve_playlist(url_or_id: str, max_items: int = MAX_BATCH_VIDEOS) -> Playl
     playlist_id = extract_playlist_id(url_or_id)
     limit = max(1, min(max_items, MAX_BATCH_VIDEOS))
 
-    http_proxy, https_proxy = _get_proxy_urls()
-    proxy_url = https_proxy or http_proxy
-    headers = {
-        "User-Agent": random.choice(USER_AGENTS),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
-    ydl_opts: Dict[str, Any] = {
-        "extract_flat": True,
-        "skip_download": True,
-        "quiet": True,
-        "no_warnings": True,
-        "playlistend": limit,
-        "http_headers": headers,
-        "socket_timeout": 15,
-    }
-    if proxy_url:
-        ydl_opts["proxy"] = proxy_url
-
+    candidate_proxies = _get_candidate_proxies(MAX_PROXY_ROTATION_ATTEMPTS) or [None]
+    cookiefile = resolve_ytdlp_cookiefile()
     playlist_url = f"https://www.youtube.com/playlist?list={playlist_id}"
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(playlist_url, download=False)
+
+    info: Any = None
+    last_error: Optional[Exception] = None
+
+    for proxy_url in candidate_proxies:
+        headers = {
+            "User-Agent": random.choice(USER_AGENTS),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        ydl_opts: Dict[str, Any] = {
+            "extract_flat": True,
+            "skip_download": True,
+            "quiet": True,
+            "no_warnings": True,
+            "playlistend": limit,
+            "http_headers": headers,
+            "socket_timeout": 15,
+            "source_address": None,
+        }
+        if proxy_url:
+            ydl_opts["proxy"] = proxy_url
+        if cookiefile:
+            ydl_opts["cookiefile"] = cookiefile
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(playlist_url, download=False)
+            if info:
+                break
+        except Exception as exc:
+            last_error = exc
+            if _is_bot_or_rate_limit_error(exc):
+                continue
+            raise
 
     if not info:
+        if last_error is not None:
+            raise last_error
         raise InvalidPlaylistUrlError("Could not resolve playlist metadata from YouTube.")
 
     raw_entries = list(info.get("entries") or [])

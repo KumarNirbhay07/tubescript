@@ -1,8 +1,11 @@
+import base64
+import hashlib
 import html
 import json
 import os
 import random
 import re
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -224,15 +227,63 @@ def extract_video_id(raw_input: str) -> str:
     return video_id
 
 
-def _get_proxy_urls() -> Tuple[Optional[str], Optional[str]]:
-    unified_proxy = os.getenv("YOUTUBE_PROXY_URL") or os.getenv("PROXY_URL")
-    http_proxy = os.getenv("YOUTUBE_HTTP_PROXY") or os.getenv("HTTP_PROXY") or unified_proxy
-    https_proxy = os.getenv("YOUTUBE_HTTPS_PROXY") or os.getenv("HTTPS_PROXY") or unified_proxy
+MAX_PROXY_ROTATION_ATTEMPTS = 4
+_proxy_lock = threading.Lock()
+_proxy_rr_index = 0
+_cookies_lock = threading.Lock()
+_cached_cookie_hash: Optional[str] = None
+_cached_cookie_path: Optional[str] = None
+
+
+def _parse_proxy_list() -> List[str]:
+    """Parse single or comma-separated proxy URLs from environment variables."""
+    raw_unified = os.getenv("YOUTUBE_PROXY_URL") or os.getenv("PROXY_URL") or ""
+    candidates: List[str] = []
+    for item in raw_unified.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+
+    if not candidates:
+        fallback = (
+            os.getenv("YOUTUBE_HTTPS_PROXY")
+            or os.getenv("YOUTUBE_HTTP_PROXY")
+            or os.getenv("HTTPS_PROXY")
+            or os.getenv("HTTP_PROXY")
+            or ""
+        ).strip()
+        if fallback:
+            candidates.append(fallback)
+    return candidates
+
+
+def _get_candidate_proxies(max_attempts: int = MAX_PROXY_ROTATION_ATTEMPTS) -> List[str]:
+    """Return up to `max_attempts` rotated proxy URLs using round-robin starting offset."""
+    proxies = _parse_proxy_list()
+    if not proxies:
+        return []
+    global _proxy_rr_index
+    with _proxy_lock:
+        start = _proxy_rr_index % len(proxies)
+        _proxy_rr_index = (_proxy_rr_index + 1) % len(proxies)
+    rotated = proxies[start:] + proxies[:start]
+    return rotated[: max(1, min(max_attempts, len(rotated)))]
+
+
+def _get_proxy_urls(proxy_override: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    if proxy_override:
+        cleaned = proxy_override.strip()
+        return (cleaned, cleaned) if cleaned else (None, None)
+
+    proxy_list = _parse_proxy_list()
+    unified_proxy = proxy_list[0] if proxy_list else None
+    http_proxy = (os.getenv("YOUTUBE_HTTP_PROXY") or os.getenv("HTTP_PROXY") or "").strip() or unified_proxy
+    https_proxy = (os.getenv("YOUTUBE_HTTPS_PROXY") or os.getenv("HTTPS_PROXY") or "").strip() or unified_proxy
     return http_proxy, https_proxy
 
 
-def _get_requests_proxies() -> Optional[Dict[str, str]]:
-    http_proxy, https_proxy = _get_proxy_urls()
+def _get_requests_proxies(proxy_override: Optional[str] = None) -> Optional[Dict[str, str]]:
+    http_proxy, https_proxy = _get_proxy_urls(proxy_override=proxy_override)
     if not http_proxy and not https_proxy:
         return None
     proxies: Dict[str, str] = {}
@@ -242,14 +293,72 @@ def _get_requests_proxies() -> Optional[Dict[str, str]]:
     return proxies
 
 
-def build_proxy_config() -> Optional[ProxyConfig]:
-    """Build WebshareProxyConfig or GenericProxyConfig from environment variables."""
-    ws_user = os.getenv("WEBSHARE_PROXY_USERNAME")
-    ws_pass = os.getenv("WEBSHARE_PROXY_PASSWORD")
-    if ws_user and ws_pass:
-        return WebshareProxyConfig(proxy_username=ws_user, proxy_password=ws_pass)
+def resolve_ytdlp_cookiefile() -> Optional[str]:
+    """Write optional YOUTUBE_COOKIES_TXT or YOUTUBE_COOKIES_B64 to a temp Netscape cookies file."""
+    global _cached_cookie_hash, _cached_cookie_path
 
-    http_proxy, https_proxy = _get_proxy_urls()
+    raw_txt = (os.getenv("YOUTUBE_COOKIES_TXT") or "").strip()
+    raw_b64 = (os.getenv("YOUTUBE_COOKIES_B64") or "").strip()
+
+    cookie_content = ""
+    if raw_txt:
+        cookie_content = (
+            raw_txt.replace("\\n", "\n") if "\n" not in raw_txt and "\\n" in raw_txt else raw_txt
+        )
+    elif raw_b64:
+        try:
+            cookie_content = base64.b64decode(raw_b64, validate=False).decode("utf-8", errors="ignore")
+        except Exception:
+            cookie_content = ""
+
+    if not cookie_content.strip():
+        return None
+
+    digest = hashlib.sha256(cookie_content.encode("utf-8")).hexdigest()[:16]
+    with _cookies_lock:
+        if (
+            _cached_cookie_hash == digest
+            and _cached_cookie_path
+            and os.path.exists(_cached_cookie_path)
+        ):
+            return _cached_cookie_path
+
+        cookie_path = os.path.join(tempfile.gettempdir(), f"tubescript_cookies_{digest}.txt")
+        with open(cookie_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(cookie_content)
+        _cached_cookie_hash = digest
+        _cached_cookie_path = cookie_path
+        return cookie_path
+
+
+def _is_bot_or_rate_limit_error(exc: Optional[Exception]) -> bool:
+    if exc is None:
+        return False
+    if isinstance(exc, (IpBlocked, RequestBlocked, PoTokenRequired)):
+        return True
+    msg = str(exc).lower()
+    bot_markers = (
+        "429",
+        "too many requests",
+        "sign in to confirm",
+        "not a bot",
+        "ipblocked",
+        "requestblocked",
+        "captcha",
+        "bot detection",
+    )
+    return any(marker in msg for marker in bot_markers)
+
+
+def build_proxy_config(proxy_override: Optional[str] = None) -> Optional[ProxyConfig]:
+    """Build WebshareProxyConfig or GenericProxyConfig from environment variables or override URL."""
+    if not proxy_override:
+        ws_user = os.getenv("WEBSHARE_PROXY_USERNAME")
+        ws_pass = os.getenv("WEBSHARE_PROXY_PASSWORD")
+        if ws_user and ws_pass:
+            return WebshareProxyConfig(proxy_username=ws_user, proxy_password=ws_pass)
+
+    http_proxy, https_proxy = _get_proxy_urls(proxy_override=proxy_override)
     if not http_proxy and not https_proxy:
         return None
 
@@ -259,9 +368,9 @@ def build_proxy_config() -> Optional[ProxyConfig]:
     )
 
 
-def create_transcript_client() -> YouTubeTranscriptApi:
+def create_transcript_client(proxy_override: Optional[str] = None) -> YouTubeTranscriptApi:
     """Create a v1.x YouTubeTranscriptApi instance with optional proxy configuration."""
-    proxy_config = build_proxy_config()
+    proxy_config = build_proxy_config(proxy_override=proxy_override)
     if proxy_config is not None:
         return YouTubeTranscriptApi(proxy_config=proxy_config)
     return YouTubeTranscriptApi()
@@ -367,7 +476,9 @@ def align_translated_segments(
     return aligned
 
 
-def fetch_video_metadata(video_id: str) -> Tuple[str, str, str]:
+def fetch_video_metadata(
+    video_id: str, proxy_override: Optional[str] = None
+) -> Tuple[str, str, str]:
     """Fetch video title, channel name, and thumbnail URL via YouTube oEmbed."""
     default_title = f"YouTube Video ({video_id})"
     default_channel = "YouTube"
@@ -376,10 +487,12 @@ def fetch_video_metadata(video_id: str) -> Tuple[str, str, str]:
     oembed_url = (
         f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
     )
+    proxies = _get_requests_proxies(proxy_override=proxy_override)
     try:
         resp = requests.get(
             oembed_url,
             headers={"User-Agent": random.choice(USER_AGENTS)},
+            proxies=proxies,
             timeout=6,
         )
         if resp.ok:
@@ -528,6 +641,7 @@ def _extract_via_youtube_transcript_api(
     lang: Optional[str],
     translate_to: Optional[str] = None,
     client: Optional[YouTubeTranscriptApi] = None,
+    proxy_override: Optional[str] = None,
 ) -> Tuple[
     str,
     str,
@@ -541,7 +655,7 @@ def _extract_via_youtube_transcript_api(
     List[TranscriptSegment],
     Optional[str],
 ]:
-    ytt_api = client or create_transcript_client()
+    ytt_api = client or create_transcript_client(proxy_override=proxy_override)
     transcript_list = ytt_api.list(video_id)
     transcript_objs = list(transcript_list)
     available_languages: List[LanguageOption] = [
@@ -719,6 +833,7 @@ def _extract_via_yt_dlp(
     video_id: str,
     lang: Optional[str],
     translate_to: Optional[str] = None,
+    proxy_override: Optional[str] = None,
 ) -> Tuple[
     str,
     str,
@@ -733,7 +848,7 @@ def _extract_via_yt_dlp(
     List[TranscriptSegment],
     Optional[str],
 ]:
-    http_proxy, https_proxy = _get_proxy_urls()
+    http_proxy, https_proxy = _get_proxy_urls(proxy_override=proxy_override)
     proxy_url = https_proxy or http_proxy
     headers = {
         "User-Agent": random.choice(USER_AGENTS),
@@ -748,9 +863,13 @@ def _extract_via_yt_dlp(
         "writeautomaticsub": True,
         "http_headers": headers,
         "socket_timeout": 15,
+        "source_address": None,
     }
     if proxy_url:
         ydl_opts["proxy"] = proxy_url
+    cookiefile = resolve_ytdlp_cookiefile()
+    if cookiefile:
+        ydl_opts["cookiefile"] = cookiefile
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
@@ -809,7 +928,7 @@ def _extract_via_yt_dlp(
         selected_code = next(iter(track_lookup.keys()))
 
     lang_name, is_generated, tracks = track_lookup[selected_code]
-    proxies = _get_requests_proxies()
+    proxies = _get_requests_proxies(proxy_override=proxy_override)
     segments = _download_subtitle_tracks(tracks, headers, proxies, video_id)
 
     if not segments:
@@ -914,6 +1033,7 @@ def _extract_via_innertube_watch(
     video_id: str,
     lang: Optional[str],
     translate_to: Optional[str] = None,
+    proxy_override: Optional[str] = None,
 ) -> Tuple[
     str,
     str,
@@ -927,7 +1047,7 @@ def _extract_via_innertube_watch(
     List[TranscriptSegment],
     Optional[str],
 ]:
-    proxies = _get_requests_proxies()
+    proxies = _get_requests_proxies(proxy_override=proxy_override)
     ua = random.choice(USER_AGENTS)
     headers = {
         "User-Agent": ua,
@@ -1130,19 +1250,26 @@ def _extract_via_innertube_watch(
     )
 
 
-def fetch_transcript_data(
-    url_or_id: str,
-    lang: Optional[str] = None,
-    translate_to: Optional[str] = None,
-    client: Optional[YouTubeTranscriptApi] = None,
-) -> TranscriptResponse:
-    """Fetch transcript, optional translation, and NLP insights via 3-tier fallback + 1h TTL cache."""
-    video_id = extract_video_id(url_or_id)
-
-    cached = _get_cached_transcript(video_id, lang, translate_to)
-    if cached is not None:
-        return cached
-
+def _run_three_tier_attempt(
+    video_id: str,
+    lang: Optional[str],
+    translate_to: Optional[str],
+    client: Optional[YouTubeTranscriptApi],
+    proxy_override: Optional[str],
+) -> Tuple[
+    str,
+    str,
+    bool,
+    List[LanguageOption],
+    List[TranscriptSegment],
+    str,
+    Dict[str, Any],
+    List[TranslationLanguageOption],
+    Optional[str],
+    Optional[str],
+    List[TranscriptSegment],
+    Optional[str],
+]:
     lang_name = "Unknown"
     lang_code = lang or "en"
     is_generated = False
@@ -1161,6 +1288,18 @@ def fetch_transcript_data(
 
     # Tier 1: youtube-transcript-api v1.x instance API
     try:
+        try:
+            t1_out = _extract_via_youtube_transcript_api(
+                video_id,
+                lang,
+                translate_to=translate_to,
+                client=client,
+                proxy_override=proxy_override,
+            )
+        except TypeError:
+            t1_out = _extract_via_youtube_transcript_api(
+                video_id, lang, translate_to=translate_to, client=client
+            )
         (
             lang_name,
             lang_code,
@@ -1173,9 +1312,7 @@ def fetch_transcript_data(
             translated_lang_code,
             translated_segments,
             translation_error,
-        ) = _extract_via_youtube_transcript_api(
-            video_id, lang, translate_to=translate_to, client=client
-        )
+        ) = t1_out
     except (InvalidYouTubeUrlError, InvalidVideoId, TranscriptsDisabled, VideoUnavailable, VideoUnplayable):
         raise
     except Exception as exc:
@@ -1184,8 +1321,15 @@ def fetch_transcript_data(
     # Tier 2: yt-dlp Python API fallback
     if tier1_error is not None:
         try:
-            ytdlp_out = _extract_via_yt_dlp(video_id, lang, translate_to=translate_to)
-            # Support 7-tuple mocks in existing tests as well as full 12-tuple return
+            try:
+                ytdlp_out = _extract_via_yt_dlp(
+                    video_id,
+                    lang,
+                    translate_to=translate_to,
+                    proxy_override=proxy_override,
+                )
+            except TypeError:
+                ytdlp_out = _extract_via_yt_dlp(video_id, lang, translate_to=translate_to)
             if len(ytdlp_out) == 7:
                 (
                     lang_name,
@@ -1218,9 +1362,17 @@ def fetch_transcript_data(
     # Tier 3: Direct watch-page / Innertube captionTracks fallback
     if tier1_error is not None and tier2_error is not None:
         try:
-            it_out = _extract_via_innertube_watch(
-                video_id, lang, translate_to=translate_to
-            )
+            try:
+                it_out = _extract_via_innertube_watch(
+                    video_id,
+                    lang,
+                    translate_to=translate_to,
+                    proxy_override=proxy_override,
+                )
+            except TypeError:
+                it_out = _extract_via_innertube_watch(
+                    video_id, lang, translate_to=translate_to
+                )
             if len(it_out) == 6:
                 (
                     lang_name,
@@ -1250,11 +1402,92 @@ def fetch_transcript_data(
                 if isinstance(err, (IpBlocked, RequestBlocked, PoTokenRequired)):
                     raise err
             for err in (tier1_error, tier2_error, tier3_error):
+                if _is_bot_or_rate_limit_error(err):
+                    raise RequestBlocked(video_id) from err
+            for err in (tier1_error, tier2_error, tier3_error):
                 if isinstance(err, (NoTranscriptFound, AgeRestricted)):
                     raise err
             raise tier3_error
 
-    title, channel_name, thumbnail_url = fetch_video_metadata(video_id)
+    return (
+        lang_name,
+        lang_code,
+        is_generated,
+        available_languages,
+        segments,
+        source_engine,
+        meta_hints,
+        translation_languages,
+        translated_lang_name,
+        translated_lang_code,
+        translated_segments,
+        translation_error,
+    )
+
+
+def fetch_transcript_data(
+    url_or_id: str,
+    lang: Optional[str] = None,
+    translate_to: Optional[str] = None,
+    client: Optional[YouTubeTranscriptApi] = None,
+) -> TranscriptResponse:
+    """Fetch transcript, optional translation, and NLP insights via 3-tier fallback + multi-proxy rotation + 1h TTL cache."""
+    video_id = extract_video_id(url_or_id)
+
+    cached = _get_cached_transcript(video_id, lang, translate_to)
+    if cached is not None:
+        return cached
+
+    candidate_proxies = (
+        [None]
+        if client is not None
+        else (_get_candidate_proxies(MAX_PROXY_ROTATION_ATTEMPTS) or [None])
+    )
+
+    chosen_proxy: Optional[str] = None
+    last_bot_error: Optional[Exception] = None
+
+    for proxy_url in candidate_proxies:
+        try:
+            (
+                lang_name,
+                lang_code,
+                is_generated,
+                available_languages,
+                segments,
+                source_engine,
+                meta_hints,
+                translation_languages,
+                translated_lang_name,
+                translated_lang_code,
+                translated_segments,
+                translation_error,
+            ) = _run_three_tier_attempt(
+                video_id=video_id,
+                lang=lang,
+                translate_to=translate_to,
+                client=client,
+                proxy_override=proxy_url,
+            )
+            chosen_proxy = proxy_url
+            last_bot_error = None
+            break
+        except (InvalidYouTubeUrlError, InvalidVideoId, TranscriptsDisabled, VideoUnavailable, VideoUnplayable):
+            raise
+        except Exception as exc:
+            if _is_bot_or_rate_limit_error(exc):
+                last_bot_error = exc
+                continue
+            raise
+
+    if last_bot_error is not None:
+        if isinstance(last_bot_error, (IpBlocked, RequestBlocked, PoTokenRequired)):
+            raise last_bot_error
+        raise RequestBlocked(video_id) from last_bot_error
+
+    title, channel_name, thumbnail_url = fetch_video_metadata(
+        video_id, proxy_override=chosen_proxy
+    )
     if title.startswith("YouTube Video (") and meta_hints.get("title"):
         title = str(meta_hints["title"])
     if channel_name == "YouTube" and meta_hints.get("channel_name"):
