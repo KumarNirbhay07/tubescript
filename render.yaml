@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: tubescript-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: CORS_ORIGINS
+        value: http://localhost:3000,https://your-vercel-app.vercel.app
+      - key: YOUTUBE_PROXY_URL
+        sync: false
+      - key: WEBSHARE_PROXY_USERNAME
+        sync: false
+      - key: WEBSHARE_PROXY_PASSWORD
+        sync: false
