@@ -9,6 +9,10 @@ services:
     envVars:
       - key: CORS_ORIGINS
         value: http://localhost:3000,https://your-vercel-app.vercel.app
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "60"
+      - key: MAX_REQUEST_BODY_BYTES
+        value: "5242880"
       - key: YOUTUBE_PROXY_URL
         sync: false
       - key: WEBSHARE_PROXY_USERNAME

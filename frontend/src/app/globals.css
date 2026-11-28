@@ -37,3 +37,36 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(113, 113, 122, 0.55);
 }
+
+/* Crisp black-on-white academic PDF Study Sheet print rules */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 16mm 14mm;
+  }
+
+  html,
+  html.dark,
+  body {
+    background: #ffffff !important;
+    color: #09090b !important;
+    color-scheme: light !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+    background: #ffffff !important;
+    color: #09090b !important;
+  }
+
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

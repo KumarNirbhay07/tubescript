@@ -1,20 +1,32 @@
-import type { HistoryItem, TranscriptResponse } from "@/types/transcript";
+import type { AiByokConfig, HistoryItem, TranscriptResponse } from "@/types/transcript";
 
 const HISTORY_KEY = "tubescript-history";
 const HISTORY_EVENT = "tubescript-history-change";
 const BOOKMARKS_KEY = "tubescript-bookmarks";
 const BOOKMARKS_EVENT = "tubescript-bookmarks-change";
+const BYOK_KEY = "tubescript-byok-ai";
+const BYOK_EVENT = "tubescript-byok-change";
+const NOTES_KEY = "tubescript-notes";
+const NOTES_EVENT = "tubescript-notes-change";
 
 const MAX_HISTORY_ITEMS = 15;
 
 const EMPTY_HISTORY: HistoryItem[] = [];
 const EMPTY_BOOKMARKS: Record<string, number[]> = {};
+const EMPTY_BYOK: AiByokConfig = { provider: "gemini", apiKey: "" };
+const EMPTY_NOTES: Record<string, string> = {};
 
 let cachedHistoryRaw: string | null = null;
 let cachedHistoryParsed: HistoryItem[] = EMPTY_HISTORY;
 
 let cachedBookmarksRaw: string | null = null;
 let cachedBookmarksParsed: Record<string, number[]> = EMPTY_BOOKMARKS;
+
+let cachedByokRaw: string | null = null;
+let cachedByokParsed: AiByokConfig = EMPTY_BYOK;
+
+let cachedNotesRaw: string | null = null;
+let cachedNotesParsed: Record<string, string> = EMPTY_NOTES;
 
 export function subscribeHistory(callback: () => void): () => void {
   window.addEventListener("storage", callback);
@@ -158,4 +170,118 @@ export function toggleBookmarkTimestamp(
     // Ignore errors
   }
   return !isStarred;
+}
+
+export function subscribeByok(callback: () => void): () => void {
+  window.addEventListener("storage", callback);
+  window.addEventListener(BYOK_EVENT, callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener(BYOK_EVENT, callback);
+  };
+}
+
+export function getByokSnapshot(): AiByokConfig {
+  try {
+    const raw = window.localStorage.getItem(BYOK_KEY);
+    if (raw === cachedByokRaw) return cachedByokParsed;
+    cachedByokRaw = raw;
+    if (!raw) {
+      cachedByokParsed = EMPTY_BYOK;
+      return cachedByokParsed;
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && typeof parsed.apiKey === "string") {
+      cachedByokParsed = {
+        provider:
+          parsed.provider === "groq" || parsed.provider === "openai"
+            ? parsed.provider
+            : "gemini",
+        apiKey: parsed.apiKey,
+        model: typeof parsed.model === "string" ? parsed.model : "",
+      };
+      return cachedByokParsed;
+    }
+    return EMPTY_BYOK;
+  } catch {
+    return EMPTY_BYOK;
+  }
+}
+
+export function getServerByokSnapshot(): AiByokConfig {
+  return EMPTY_BYOK;
+}
+
+export function saveByokConfig(config: AiByokConfig): void {
+  try {
+    const serialized = JSON.stringify(config);
+    cachedByokRaw = serialized;
+    cachedByokParsed = config;
+    window.localStorage.setItem(BYOK_KEY, serialized);
+    window.dispatchEvent(new Event(BYOK_EVENT));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearByokConfig(): void {
+  try {
+    cachedByokRaw = null;
+    cachedByokParsed = EMPTY_BYOK;
+    window.localStorage.removeItem(BYOK_KEY);
+    window.dispatchEvent(new Event(BYOK_EVENT));
+  } catch {
+    // Ignore errors
+  }
+}
+
+export function subscribeNotes(callback: () => void): () => void {
+  window.addEventListener("storage", callback);
+  window.addEventListener(NOTES_EVENT, callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener(NOTES_EVENT, callback);
+  };
+}
+
+export function getNotesSnapshot(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(NOTES_KEY);
+    if (raw === cachedNotesRaw) return cachedNotesParsed;
+    cachedNotesRaw = raw;
+    if (!raw) {
+      cachedNotesParsed = EMPTY_NOTES;
+      return cachedNotesParsed;
+    }
+    const parsed = JSON.parse(raw);
+    cachedNotesParsed =
+      parsed && typeof parsed === "object" ? parsed : EMPTY_NOTES;
+    return cachedNotesParsed;
+  } catch {
+    return EMPTY_NOTES;
+  }
+}
+
+export function getServerNotesSnapshot(): Record<string, string> {
+  return EMPTY_NOTES;
+}
+
+export function saveVideoNote(videoId: string, content: string): void {
+  if (!videoId) return;
+  const current = getNotesSnapshot();
+  const nextMap = { ...current };
+  if (content === "") {
+    delete nextMap[videoId];
+  } else {
+    nextMap[videoId] = content;
+  }
+  try {
+    const serialized = JSON.stringify(nextMap);
+    cachedNotesRaw = serialized;
+    cachedNotesParsed = nextMap;
+    window.localStorage.setItem(NOTES_KEY, serialized);
+    window.dispatchEvent(new Event(NOTES_EVENT));
+  } catch {
+    // Ignore storage quota errors
+  }
 }

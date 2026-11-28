@@ -44,6 +44,7 @@ declare global {
 
 export interface YouTubePlayerHandle {
   seekTo: (seconds: number) => void;
+  getCurrentTime: () => number;
 }
 
 interface YouTubePlayerProps {
@@ -93,6 +94,18 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
     }, [onTimeUpdate]);
 
     useImperativeHandle(ref, () => ({
+      getCurrentTime: () => {
+        const player = playerRef.current;
+        if (player && isReadyRef.current) {
+          try {
+            const t = player.getCurrentTime();
+            return typeof t === "number" && !Number.isNaN(t) ? t : 0;
+          } catch {
+            return 0;
+          }
+        }
+        return 0;
+      },
       seekTo: (seconds: number) => {
         const player = playerRef.current;
         if (player && isReadyRef.current) {
